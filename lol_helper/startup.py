@@ -7,7 +7,8 @@ from typing import Any
 class StartupNotice:
     """Brief, non-modal confirmation that the background helper is running."""
 
-    def __init__(self, root: tk.Tk, duration_ms: int = 8000):
+    def __init__(self, root: tk.Tk, duration_ms: int = 8000,
+                 launch_error: str | None = None):
         self.window = tk.Toplevel(root)
         self.window.title("LOL Helper · 已启动")
         self.window.configure(bg="#07131f", padx=24, pady=20)
@@ -20,6 +21,10 @@ class StartupNotice:
                                bg="#07131f", fg="#edf3f7", wraplength=390, height=2, anchor="w",
                                justify="left", font=("Microsoft YaHei UI", 10))
         self.status.pack(anchor="w", pady=(12, 6))
+        if launch_error:
+            tk.Label(self.window, text=f"{launch_error}\n助手会继续在后台运行，可手动启动游戏。",
+                     bg="#07131f", fg="#c99b3d", wraplength=390, justify="left",
+                     font=("Microsoft YaHei UI", 10)).pack(anchor="w", pady=(0, 10))
         tk.Label(self.window,
                  text="进入大乱斗选角后自动显示英雄横条。\n"
                       "助手会继续在后台运行；退出请右键系统托盘图标。\n"

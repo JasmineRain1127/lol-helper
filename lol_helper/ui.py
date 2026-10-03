@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import concurrent.futures
 import queue
+import sys
 import tkinter as tk
 import time
 from collections.abc import Collection
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from .automation import AutomationEngine
 from .config import Settings
 from .ddragon import ChampionSummary, DataDragon
+from .launcher import launch_game
 from .logging_setup import configure_logging
 from .startup import StartupNotice
 from .window_docking import (
@@ -29,6 +32,7 @@ ACTIVE_CARD = "#17394f"
 FRAME_BORDER = "#5b4930"
 IDLE_BORDER = "#294657"
 GOLD = "#c99b3d"
+APP_ICON_PATH = Path(__file__).resolve().parent / "assets" / "league.ico"
 
 BAR_HEIGHT = 72
 DOCK_INTERVAL_MS = 350
@@ -88,8 +92,11 @@ class App:
         self.root.geometry(f"600x{BAR_HEIGHT}+0+0")
         self.root.attributes("-topmost", False)
         self.root.overrideredirect(True)
-        self._app_icon = self._create_app_icon()
-        self.root.iconphoto(True, self._app_icon)
+        if sys.platform == "win32" and APP_ICON_PATH.is_file():
+            self.root.iconbitmap(default=str(APP_ICON_PATH))
+        else:
+            self._app_icon = self._create_app_icon()
+            self.root.iconphoto(True, self._app_icon)
 
         self.settings = Settings.load()
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -114,8 +121,10 @@ class App:
         self.animation_jobs: dict[int, str] = {}
         self.animations_enabled = system_window_animations_enabled()
 
+        logger = configure_logging()
+        launch_error = launch_game(self.settings, logger)
         self.engine = AutomationEngine(
-            self._settings_snapshot, self._on_event, configure_logging()
+            self._settings_snapshot, self._on_event, logger
         )
 
         self._build()
@@ -126,7 +135,7 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.tray = TrayIcon(self.root, self._close)
         self.root.withdraw()
-        self.startup_notice = StartupNotice(self.root)
+        self.startup_notice = StartupNotice(self.root, launch_error=launch_error)
         self.root.after(80, self._drain_events)
         self.root.after(DOCK_INTERVAL_MS, self._dock_to_client)
         self.root.after(100, self._sync_focus)

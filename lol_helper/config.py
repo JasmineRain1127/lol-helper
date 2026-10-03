@@ -22,6 +22,8 @@ class Settings:
     auto_bench_swap: bool = True
     preferred_champions: list[int] = field(default_factory=list)
     poll_interval_ms: int = 350
+    launch_game_on_startup: bool = True
+    game_executable: str = r"D:\WeGameApps\英雄联盟\WeGameLauncher\launcher.exe"
 
     @classmethod
     def load(cls, path: Path = CONFIG_PATH) -> "Settings":
@@ -34,7 +36,7 @@ class Settings:
             if not isinstance(raw, dict):
                 return cls()
             value = cls()
-            for name in ("auto_accept", "auto_pick", "auto_bench_swap"):
+            for name in ("auto_accept", "auto_pick", "auto_bench_swap", "launch_game_on_startup"):
                 if type(raw.get(name)) is bool:
                     setattr(value, name, raw[name])
             interval = raw.get("poll_interval_ms")
@@ -45,6 +47,9 @@ class Settings:
                 value.preferred_champions = list(dict.fromkeys(
                     item for item in preferred if type(item) is int and item > 0
                 ))
+            executable = raw.get("game_executable")
+            if isinstance(executable, str) and executable.strip():
+                value.game_executable = executable.strip()
             return value
         except (OSError, ValueError, TypeError):
             return cls()
