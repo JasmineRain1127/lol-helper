@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import http.client
 import json
 import os
 import re
 import ssl
 import subprocess
 import sys
-import urllib.error
-import urllib.request
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .autostart import find_lol_pids
 
 
 class LCUError(RuntimeError):
@@ -99,6 +101,17 @@ def restart_as_admin() -> bool:
 
 
 def discover_credentials() -> Credentials:
+    # Fast zero-subprocess check: avoid spawning PowerShell while LOL is not running.
+    pids = find_lol_pids()
+    if pids is not None and not pids:
+        raise LCUNotRunning("未发现已启动的 LeagueClientUx.exe")
+
+    # Prefer reading lockfile directly before spawning PowerShell.
+    for path in _lockfile_candidates():
+        credentials = _credentials_from_lockfile(path)
+        if credentials:
+            return credentials
+
     script = (
         "$p=Get-CimInstance Win32_Process -Filter \"Name='LeagueClientUx.exe'\" | "
         "Select-Object -First 1 -ExpandProperty CommandLine; if($p){$p}"
@@ -120,15 +133,23 @@ def discover_credentials() -> Credentials:
     credentials = _extract_credentials(result.stdout)
     if credentials:
         return credentials
-    for path in _lockfile_candidates():
-        credentials = _credentials_from_lockfile(path)
-        if credentials:
-            return credentials
+
+    if pids:
+        raise LCUPermissionDenied("检测到客户端，但无权读取 LCU 凭据；请以管理员身份重启助手")
     try:
         probe = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-             "if(Get-Process LeagueClientUx -ErrorAction SilentlyContinue){'running'}"],
-            capture_output=True, text=True, timeout=4, creationflags=flags, check=False,
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "if(Get-Process LeagueClientUx -ErrorAction SilentlyContinue){'running'}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            creationflags=flags,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         probe = None
@@ -138,35 +159,90 @@ def discover_credentials() -> Credentials:
 
 
 class LCUClient:
+    """Thread-safe local LCU HTTPS client using persistent keep-alive connections."""
+
     def __init__(self, credentials: Credentials | None = None, timeout: float = 2.0):
         self.credentials = credentials or discover_credentials()
         self.timeout = timeout
         self._ssl_context = ssl._create_unverified_context()
+        self._auth_header = "Basic " + base64.b64encode(
+            f"riot:{self.credentials.token}".encode()
+        ).decode()
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPSConnection | None = None
 
-    def request(self, method: str, path: str, data: Any = None) -> Any:
+    def _reset_connection(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            self._conn = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._reset_connection()
+
+    def _raw_request(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        content_type: str | None = "application/json",
+    ) -> tuple[int, bytes]:
         if not path.startswith("/"):
             path = "/" + path
+        headers = {
+            "Authorization": self._auth_header,
+            "Connection": "keep-alive",
+        }
+        if content_type:
+            headers["Content-Type"] = content_type
+
+        with self._lock:
+            last_error: Exception | None = None
+            for attempt in range(2):
+                reused = self._conn is not None
+                if self._conn is None:
+                    self._conn = http.client.HTTPSConnection(
+                        "127.0.0.1",
+                        self.credentials.port,
+                        timeout=self.timeout,
+                        context=self._ssl_context,
+                    )
+                try:
+                    self._conn.request(method.upper(), path, body=body, headers=headers)
+                    response = self._conn.getresponse()
+                    payload = response.read()
+                    status = response.status
+                    if response.will_close:
+                        self._reset_connection()
+                    return status, payload
+                except (http.client.HTTPException, TimeoutError, OSError) as exc:
+                    last_error = exc
+                    self._reset_connection()
+                    if reused and attempt == 0:
+                        continue
+                    break
+            raise LCUNotRunning("LCU 连接已断开") from last_error
+
+    def request(self, method: str, path: str, data: Any = None) -> Any:
         raw = None if data is None else json.dumps(data).encode("utf-8")
-        auth = base64.b64encode(f"riot:{self.credentials.token}".encode()).decode()
-        request = urllib.request.Request(
-            f"https://127.0.0.1:{self.credentials.port}{path}",
-            data=raw,
-            method=method.upper(),
-            headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout, context=self._ssl_context) as response:
-                body = response.read()
-                return json.loads(body) if body else None
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
+        status, payload = self._raw_request(method, path, body=raw, content_type="application/json")
+        if status >= 400:
+            text = payload.decode("utf-8", errors="replace")
             try:
-                body = json.loads(body)
+                parsed: Any = json.loads(text)
             except ValueError:
-                pass
-            raise LCUResponseError(exc.code, body) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise LCUNotRunning("LCU 连接已断开") from exc
+                parsed = text
+            raise LCUResponseError(status, parsed)
+        return json.loads(payload) if payload else None
+
+    def get_bytes(self, path: str) -> bytes:
+        status, payload = self._raw_request("GET", path, body=None, content_type=None)
+        if status >= 400:
+            raise LCUResponseError(status, payload.decode("utf-8", errors="replace"))
+        return payload
 
     def get(self, path: str) -> Any:
         return self.request("GET", path)

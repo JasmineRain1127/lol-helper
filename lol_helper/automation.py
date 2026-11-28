@@ -10,10 +10,17 @@ from pathlib import Path
 from typing import Any
 
 from .config import ROOT, Settings
-from .lcu import LCUClient, LCUNotRunning, LCUPermissionDenied, LCUResponseError
+from .lcu import LCUClient, LCUError, LCUNotRunning, LCUPermissionDenied, LCUResponseError
 
 
 EventCallback = Callable[[str, Any], None]
+
+# Fast active-snipe cadence while waiting for champ-select unlock or bench cooldown.
+ACTIVE_SNIPE_INTERVAL_SECONDS = 0.06
+SWAP_UNCONFIRMED_RETRY_SECONDS = 0.16
+SWAP_REJECTED_RETRY_SECONDS = 0.08
+PICK_RETRY_SECONDS = 0.14
+TRANSIENT_ACTION_STATUSES = frozenset({400, 404, 409, 422, 500})
 
 
 def _int(value: Any) -> int | None:
@@ -114,11 +121,14 @@ class AutomationEngine:
         self._event = event
         self._logger = logger
         self._stop = threading.Event()
+        self._wakeup = threading.Event()
         self._thread: threading.Thread | None = None
         self._client: LCUClient | None = None
         self._accepted_id: str | None = None
         self._picked_session = False
+        self._target_achieved = False
         self._swap_attempt: dict[int, float] = {}
+        self._pick_attempt: dict[int, float] = {}
         self._last_session: dict[str, Any] | None = None
         self._catalog_loaded = False
         self._last_phase: str | None = None
@@ -128,15 +138,18 @@ class AutomationEngine:
 
     def set_target_champion(self, champion_id: int | None) -> None:
         with self._target_lock:
-            if champion_id == self._target_champion_id:
+            if champion_id == self._target_champion_id and not self._target_achieved:
                 return
             self._target_champion_id = champion_id
             self._picked_session = False
+            self._target_achieved = False
             self._swap_attempt.clear()
+            self._pick_attempt.clear()
+        self._wakeup.set()
         if champion_id:
             self._emit("info", f"本局目标已更换为英雄 ID {champion_id}")
         else:
-            self._event("info", "已清除本局选取目标")
+            self._emit("info", "已清除本局选取目标")
 
     def target_champion(self) -> int | None:
         """Return the latest selected target, including clicks newer than queued events."""
@@ -146,17 +159,48 @@ class AutomationEngine:
         with self._target_lock:
             return self._target_champion_id
 
+    def fetch_local_portrait(self, champion_id: int) -> bytes | None:
+        """Fallback portrait bytes directly from the local League client when Data Dragon is unavailable."""
+        client = self._client
+        if client is None or not hasattr(client, "get_bytes"):
+            return None
+        try:
+            data = client.get_bytes(f"/lol-game-data/assets/v1/champion-icons/{champion_id}.png")
+            return data if data else None
+        except (LCUError, OSError):
+            return None
+
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        self._wakeup.clear()
         self._thread = threading.Thread(target=self._run, name="lcu-monitor", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self._wakeup.set()
         if self._thread:
             self._thread.join(timeout=2)
+        if self._client is not None and hasattr(self._client, "close"):
+            self._client.close()
+
+    def _next_poll_interval(self) -> float:
+        base = max(150, min(self._settings_provider().poll_interval_ms, 2000)) / 1000
+        if self._last_phase == "ChampSelect":
+            with self._target_lock:
+                actively_seeking = self._target_champion_id is not None and not self._target_achieved
+            if actively_seeking:
+                return min(base, ACTIVE_SNIPE_INTERVAL_SECONDS)
+        return base
+
+    def _wait_interval(self, seconds: float) -> None:
+        if isinstance(self._stop, threading.Event):
+            self._wakeup.wait(seconds)
+            self._wakeup.clear()
+        else:
+            self._stop.wait(seconds)
 
     def save_diagnostic(self) -> Path:
         if self._last_session is None:
@@ -236,10 +280,11 @@ class AutomationEngine:
             except Exception as exc:  # keep the monitor alive and retain diagnostics
                 self._logger.exception("监控循环异常")
                 self._event("error", f"监控异常：{exc}")
-            interval = max(150, min(self._settings_provider().poll_interval_ms, 2000)) / 1000
-            self._stop.wait(interval)
+            self._wait_interval(self._next_poll_interval())
 
     def _disconnect(self) -> None:
+        if self._client is not None and hasattr(self._client, "close"):
+            self._client.close()
         self._client = None
         self._catalog_loaded = False
         self._last_phase = None
@@ -251,7 +296,9 @@ class AutomationEngine:
         self._last_session = None
         with self._target_lock:
             self._picked_session = False
+            self._target_achieved = False
             self._swap_attempt.clear()
+            self._pick_attempt.clear()
             had_target = self._target_champion_id is not None
             self._target_champion_id = None
         if had_target:
@@ -289,7 +336,12 @@ class AutomationEngine:
 
     def _champ_select(self, settings: Settings) -> None:
         assert self._client is not None
-        session = self._client.get("/lol-champ-select/v1/session")
+        try:
+            session = self._client.get("/lol-champ-select/v1/session")
+        except LCUResponseError as exc:
+            if exc.status == 404:
+                return
+            raise
         if not isinstance(session, dict):
             return
         self._last_session = session
@@ -297,17 +349,43 @@ class AutomationEngine:
         ordered_bench = bench_champion_ids(session)
         bench = set(ordered_bench)
         current = current_champion_id(session)
-        target = self._target()
+
+        # Reconcile target against authoritative server state.
+        just_achieved = False
+        with self._target_lock:
+            target = self._target_champion_id
+            if target is not None:
+                if current == target:
+                    if not self._target_achieved:
+                        self._target_achieved = True
+                        self._picked_session = True
+                        just_achieved = True
+                elif self._target_achieved:
+                    # Player manually switched away inside the client after we already
+                    # obtained their target; clear it so we don't fight them.
+                    self._target_champion_id = None
+                    self._target_achieved = False
+                    self._picked_session = False
+                    self._swap_attempt.clear()
+                    self._pick_attempt.clear()
+                    target = None
+
+        if just_achieved and target is not None:
+            self._emit("info", f"已确认换到目标英雄 ID {target}")
+
+        bench_enabled = session.get("benchEnabled") is not False
         self._event("champ_select", {
             "bench": ordered_bench,
+            "bench_enabled": bench_enabled,
             "current": current,
             "target": target,
         })
-        if target is None or target == current:
+        if target is None or target == current or self._target_achieved:
             return
-        if settings.auto_bench_swap and target in bench:
+
+        if settings.auto_bench_swap and target in bench and bench_enabled:
             self._try_bench_swap(target)
-        elif settings.auto_pick and target in cards and not self._picked_session:
+        elif settings.auto_pick and target in cards:
             self._try_pick(session, target)
 
     def _try_pick(self, session: dict[str, Any], chosen: int) -> None:
@@ -315,21 +393,22 @@ class AutomationEngine:
         action = current_pick_action(session)
         if not action:
             return
+        now = time.monotonic()
+        if now < self._pick_attempt.get(chosen, 0):
+            return
         action_id = action.get("id")
         try:
             self._client.patch(
                 f"/lol-champ-select/v1/session/actions/{action_id}",
                 {"championId": chosen, "completed": True},
             )
-            self._picked_session = True
-            self._emit("info", f"已按优先级选择英雄 ID {chosen}")
+            # Keep a short in-flight window until GET /session confirms current == chosen.
+            self._pick_attempt[chosen] = now + SWAP_UNCONFIRMED_RETRY_SECONDS
         except LCUResponseError as exc:
-            # The server remains authoritative; don't spam rejected card picks.
-            if exc.status in {400, 404, 409}:
-                self._picked_session = True
-                self._emit("warning", f"客户端拒绝自动选择英雄 ID {chosen}，已停止本局重试")
-            else:
-                raise
+            if exc.status in TRANSIENT_ACTION_STATUSES:
+                self._pick_attempt[chosen] = now + PICK_RETRY_SECONDS
+                return
+            raise
 
     def _try_bench_swap(self, champion_id: int) -> None:
         assert self._client is not None
@@ -338,12 +417,12 @@ class AutomationEngine:
             return
         try:
             self._client.post(f"/lol-champ-select/v1/session/bench/swap/{champion_id}")
-            self._swap_attempt[champion_id] = now + 30
-            self._emit("info", f"已交换到公共池英雄 ID {champion_id}")
+            # LCU bench swap is asynchronous and can return 204 even while the client
+            # has not unlocked swapping yet. Only pause briefly until session confirms
+            # current == champion_id; otherwise retry automatically instead of freezing 30s.
+            self._swap_attempt[champion_id] = now + SWAP_UNCONFIRMED_RETRY_SECONDS
         except LCUResponseError as exc:
-            if exc.status in {400, 404, 409}:
-                # The target remains selected and is retried as soon as the
-                # server-side per-champion cooldown permits it.
-                self._swap_attempt[champion_id] = now + 0.25
+            if exc.status in TRANSIENT_ACTION_STATUSES:
+                self._swap_attempt[champion_id] = now + SWAP_REJECTED_RETRY_SECONDS
                 return
             raise
